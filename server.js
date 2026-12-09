@@ -701,40 +701,68 @@ socket.on('startAuction', async ({ playerId, baseValue, isHidden }) => {
 });
 
     socket.on('placeBid', async ({ teamName, increment }) => {
-    if (!auctionState.activePlayerId || isProcessingSale || auctionState.timeLeft <= 0) {
-        return socket.emit('errorMsg', "Round has already ended!");
-    }
+    try {
+        if (!auctionState.activePlayerId || isProcessingSale || auctionState.timeLeft <= 0) {
+            return socket.emit('errorMsg', "Round has already ended!");
+        }
 
-    if (auctionState.skippedTeams.includes(teamName)) {
-        return socket.emit('errorMsg', "You skipped this round!");
-    }
+        const cleanTeamName = (teamName || "").trim();
 
-    if (auctionState.highestBidder === teamName) {
-        return socket.emit('errorMsg', "You are already the highest bidder!");
-    }
+        // Find exact team, or fallback to case-insensitive match
+        let team = await Team.findOne({ name: cleanTeamName });
+        if (!team && cleanTeamName) {
+            const escaped = cleanTeamName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            team = await Team.findOne({ name: new RegExp('^' + escaped + '$', 'i') });
+        }
 
-    const team = await Team.findOne({ name: teamName });
-    const playerCount = await Player.countDocuments({ soldTo: new RegExp('^' + teamName), archived: { $ne: true } });
+        // Stop safely if team doesn't exist (no crash!)
+        if (!team) {
+            console.log(`⚠️ Bid blocked: Team "${cleanTeamName}" not found in DB.`);
+            return socket.emit('errorMsg', `Team "${cleanTeamName}" is not registered in Franchise Management!`);
+        }
 
-    // Re-check after DB awaits in case timer ended while querying
-    if (!auctionState.activePlayerId || isProcessingSale || auctionState.timeLeft <= 0) {
-        return socket.emit('errorMsg', "Round just ended!");
-    }
+        const canonicalName = team.name;
 
-    if (playerCount >= team.maxCapacity) {
-        return socket.emit('errorMsg', `🚫 SQUAD FULL! Limit is ${team.maxCapacity}.`);
-    }
+        if (auctionState.skippedTeams.includes(canonicalName) || auctionState.skippedTeams.includes(cleanTeamName)) {
+            return socket.emit('errorMsg', "You skipped this round!");
+        }
 
-    const newBid = auctionState.currentBid + increment;
+        if (auctionState.highestBidder === canonicalName || auctionState.highestBidder === cleanTeamName) {
+            return socket.emit('errorMsg', "You are already the highest bidder!");
+        }
 
-    if (team && team.budget >= newBid) {
-        auctionState.currentBid = newBid;
-        auctionState.highestBidder = teamName;
-        auctionState.isFinalCall = false;
-        auctionState.finalCallText = "";
+        const escapedCanonical = canonicalName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const playerCount = await Player.countDocuments({
+            soldTo: new RegExp('^' + escapedCanonical, 'i'),
+            archived: { $ne: true }
+        });
 
-        startTimer();
-        io.emit('updateAuction', auctionState);
+        // Re-check after DB awaits in case timer ended
+        if (!auctionState.activePlayerId || isProcessingSale || auctionState.timeLeft <= 0) {
+            return socket.emit('errorMsg', "Round just ended!");
+        }
+
+        const maxCap = team.maxCapacity || 10;
+        if (playerCount >= maxCap) {
+            return socket.emit('errorMsg', `🚫 SQUAD FULL! Limit is ${maxCap}.`);
+        }
+
+        const newBid = auctionState.currentBid + Number(increment);
+
+        if (team.budget >= newBid) {
+            auctionState.currentBid = newBid;
+            auctionState.highestBidder = canonicalName;
+            auctionState.isFinalCall = false;
+            auctionState.finalCallText = "";
+
+            startTimer();
+            io.emit('updateAuction', auctionState);
+        } else {
+            socket.emit('errorMsg', `Insufficient purse! Remaining: ${team.budget}M`);
+        }
+    } catch (err) {
+        console.error("❌ placeBid Error:", err);
+        socket.emit('errorMsg', "Bid error occurred, please try again.");
     }
 });
 
